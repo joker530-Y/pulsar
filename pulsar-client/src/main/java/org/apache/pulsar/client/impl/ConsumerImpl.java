@@ -1752,16 +1752,22 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private void executeNotifyCallback(final MessageImpl<T> message) {
+        // A stale message may be recycled or replaced before we undo the prefetch accounting.
+        final int messageSize = message.size();
         messagesPrefetchedGauge.increment();
-        bytesPrefetchedGauge.add(message.size());
+        bytesPrefetchedGauge.add(messageSize);
 
         // Enqueue the message so that it can be retrieved when application calls receive()
         // if the conf.getReceiverQueueSize() is 0 then discard message if no one is waiting for it.
         // if asyncReceive is waiting then notify callback without adding to incomingMessages queue
         final long seekCountOnArrival = seekCount.get();
         internalPinnedExecutor.execute(() -> {
+            // Capture transport metadata before isValidConsumerEpoch() or onArrival() can release or replace message.
+            final ClientCnx msgCnx = message.getCnx();
+            final long msgEpoch = message.getConsumerEpoch();
+            final MessageId msgId = message.getMessageId();
             if (!isValidConsumerEpoch(message)) {
-                increaseAvailablePermits(cnx());
+                onStaleMessageDropped(msgCnx, messageSize);
                 return;
             }
             Message<T> interceptMsg = onArrival(message);
@@ -1769,8 +1775,39 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 ((MessageImpl<T>) interceptMsg).setConsumerSeekCount(seekCountOnArrival);
             }
             if (hasNextPendingReceive()) {
-                notifyPendingReceivedCallback(interceptMsg, null);
-            } else if (enqueueMessageAndCheckBatchReceive(interceptMsg) && hasPendingBatchReceive()) {
+                CompletableFuture<Message<T>> receivedFuture = null;
+                boolean validEpoch = true;
+                incomingQueueLock.lock();
+                try {
+                    // Re-check the captured epoch and pair with a pending future under incomingQueueLock
+                    // to serialize with redeliverUnacknowledgedMessages().
+                    if (!isValidConsumerEpoch(msgEpoch)) {
+                        validEpoch = false;
+                    } else {
+                        receivedFuture = nextPendingReceive();
+                    }
+                } finally {
+                    incomingQueueLock.unlock();
+                }
+                if (!validEpoch) {
+                    Message<T> discarded = interceptMsg != null ? interceptMsg : message;
+                    log.info().attr("messageId", msgId)
+                            .attr("messageConsumerEpoch", msgEpoch)
+                            .attr("consumerEpoch", CONSUMER_EPOCH.get(this))
+                            .log("Consumer filter old epoch message");
+                    try {
+                        discarded.release();
+                    } finally {
+                        onStaleMessageDropped(msgCnx, messageSize);
+                    }
+                    return;
+                }
+                if (receivedFuture != null) {
+                    notifyPendingReceivedCallback(receivedFuture, interceptMsg, null);
+                    return;
+                }
+            }
+            if (enqueueMessageAndCheckBatchReceive(interceptMsg) && hasPendingBatchReceive()) {
                 notifyPendingBatchReceivedCallBack();
             }
         });
@@ -2299,6 +2336,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return;
         }
 
+        notifyPendingReceivedCallback(receivedFuture, message, exception);
+    }
+
+    private void notifyPendingReceivedCallback(final CompletableFuture<Message<T>> receivedFuture,
+                                               final Message<T> message, Exception exception) {
         if (exception != null) {
             internalPinnedExecutor.execute(() -> receivedFuture.completeExceptionally(exception));
             return;
@@ -2575,6 +2617,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     void increaseAvailablePermits(MessageImpl<?> msg) {
         ClientCnx currentCnx = cnx();
         ClientCnx msgCnx = msg.getCnx();
+        if (msgCnx == currentCnx) {
+            increaseAvailablePermits(currentCnx);
+        }
+    }
+
+    private synchronized void onStaleMessageDropped(ClientCnx msgCnx, int messageSize) {
+        messagesPrefetchedGauge.decrement();
+        bytesPrefetchedGauge.subtract(messageSize);
+        ClientCnx currentCnx = cnx();
         if (msgCnx == currentCnx) {
             increaseAvailablePermits(currentCnx);
         }
